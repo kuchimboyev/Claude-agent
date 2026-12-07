@@ -2,23 +2,30 @@
 import re
 import unicodedata
 
-# ---- standart matnlar (admin paneldagi «Matnlar» orqali o'zgartiriladi)
+# ---- reklama: har bir avto-xabar oxiriga qo'shiladi (majburiy, foydalanuvchi o'chira olmaydi)
+AD_TEXT = ("\n\n🤖 Bu avto-xabar. Siz ham o'zingiz uchun shunday avto-xabarlarni "
+           "@ZEN_kuchbot orqali sozlab olishingiz mumkin.")
+
+# ---- standart matnlar (har bir foydalanuvchi «Matnlar» orqali o'zinikini o'zgartiradi)
+# {name} — biznes egasining ismi, {phone} — uning raqami (avtomatik almashtiriladi)
 DEFAULTS = {
-    "greeting": ("Assalomu alaykum 👋\nMen Kuchimboyevning shaxsiy AI yordamchisiman.\n"
-                 "Men Kuchimboyevga sizdan xabar kelganini yetkazdim. Tez orada javob olasiz."),
+    "greeting": ("Assalomu alaykum 👋\nMen {name}ning shaxsiy AI yordamchisiman.\n"
+                 "Men {name}ga sizdan xabar kelganini yetkazdim. Tez orada javob olasiz."),
     "offer": ("Agar yanada tezroq bog'lanishni xohlasangiz, uning shaxsiy telefon raqamini berishim mumkin.\n\n"
               "Buning uchun sizni uning yaqin insoni ekanligingizni tekshirishim lozim. "
               "Iltimos, menga bir urinishda uning tug'ilgan sanasini yuboring: DD.MM.YYYY shaklida "
               "(masalan: 31.12.1999).\n⚠️ Faqat 1 ta urinish beriladi."),
-    "ok_text": "✅ To'g'ri! Kuchimboyevning shaxsiy raqami: {phone}",
+    "ok_text": "✅ To'g'ri! {name}ning shaxsiy raqami: {phone}",
     "fail_text": ("❌ Afsuski, javob noto'g'ri. Xavfsizlik uchun raqam berilmaydi.\n"
-                  "Kuchimboyev xabaringizni ko'rgach, o'zi javob beradi."),
+                  "{name} xabaringizni ko'rgach, o'zi javob beradi."),
     "remind_text": "Iltimos, faqat tug'ilgan sanani DD.MM.YYYY shaklida yuboring (masalan: 31.12.1999). Bu yagona urinish.",
-    "spam": ("⚠️ Diqqat! Siz yuborgan xabarda havola bor, bu spam deb hisoblanadi.\n"
-             "Kuchimboyev bunday ishlarga aralashmaydi."),
-    "kw_reply": "@Shedevr_javobbot ushbu bot orqali kitoblarning javoblarini javobini olishingiz mumkin.",
+    "spam": ("⚠️ Diqqat! Siz yuborgan xabarda havola, «@» belgisi yoki reklama so'zi bor, bu spam deb hisoblanadi.\n"
+             "{name} bunday ishlarga aralashmaydi."),
+    "kw_reply": "",
     "phone": "",
-    "birthdate": "28.07.2008",
+    "birthdate": "",
+    "greet_words": "salom, assalomu alaykum, assalom, hi, hello, hey, privet, zdravstvuyte, nima gap",
+    "greet_reply": "Va alaykum assalom",
 }
 
 TEXT_LABELS = {
@@ -31,6 +38,8 @@ TEXT_LABELS = {
     "kw_reply": "📝 Javob matni (kalit so'zlar uchun)",
     "phone": "📞 Telefon raqami",
     "birthdate": "🎂 To'g'ri tug'ilgan sana (DD.MM.YYYY)",
+    "greet_words": "👋 Salom so'zlari (vergul bilan)",
+    "greet_reply": "🤝 Salomga javob matni",
 }
 
 # ---- normallashtirish: kirill/lotin, katta-kichik harf, shrift va qo'shimchalarga bardoshli
@@ -78,6 +87,32 @@ def has_link(text, entities=()):
     return bool(_URL.search(unicodedata.normalize("NFKC", text or "")))
 
 
+# ---- reklama/spam: havola + "@" + "start" so'zi + www + http(s):
+_AD_EXTRA = re.compile(r"@|(?<![a-z0-9])start(?![a-z0-9])|(?<![a-z0-9])www|https?:", re.I)
+
+
+def is_ad(text, entities=()):
+    t = unicodedata.normalize("NFKC", text or "")
+    return has_link(t, entities) or bool(_AD_EXTRA.search(t))
+
+
+# ---- salomlashuv so'zlari (butun so'z sifatida; faqat qisqa xabarlarda)
+def _words(text):
+    return re.findall(r"[a-z0-9]+", norm(text))
+
+
+def match_greet(text, csv, max_words=3):
+    ws = _words(text)
+    if not ws or len(ws) > max_words:
+        return None
+    hay = " " + " ".join(ws) + " "
+    for w in (csv or "").split(","):
+        key = " ".join(_words(w))
+        if key and f" {key} " in hay:
+            return key
+    return None
+
+
 # ---- tug'ilgan sana
 _DATE = re.compile(r"(?<!\d)(\d{1,2})\s*[./\-\s]\s*(\d{1,2})\s*[./\-\s]\s*(\d{4})(?!\d)")
 
@@ -92,21 +127,23 @@ def find_date(text):
 
 
 # ---- qaror
-def decide(text, link, c, kws, birthdate):
+def decide(text, link, c, kws, birthdate, greet=False):
     """
     c: {"greeted", "state" (none|awaiting|verified|failed), "reminded", "known"}.
     known — egasi shu chatda o'zi yozgan (do'st/tanish): spam ogohlantirishi va birinchi xabar yuborilmaydi.
-    Qaytaradi: spam | date_ok | date_fail | keyword | first_contact | remind | ignore
+    Qaytaradi: spam | date_ok | date_fail | keyword | greet | first_contact | remind | ignore
     """
     known = bool(c.get("known"))
     if link and not known:
         return "spam"
-    if c.get("state") == "awaiting" and not known:
+    if c.get("state") == "awaiting" and not known and birthdate:
         d = find_date(text)
         if d:
             return "date_ok" if d == find_date(birthdate) else "date_fail"
     if match_keyword(text, kws):
         return "keyword"
+    if greet and (c.get("greeted") or known):
+        return "greet"
     if not c.get("greeted") and not known:
         return "first_contact"
     if c.get("state") == "awaiting" and not c.get("reminded") and not known:
